@@ -266,5 +266,187 @@ var SKIP = require('../support/skip-report');
         ASSERT.equal(msgs[0].body, 'ABC');
       });
     });
+
+    describe('GHSA-2c5r-wgj8-9fr5 message end checks', function() {
+      // see GHSA-2c5r-wgj8-9fr5 and PoC in /tests/pocs/
+      var A = '-----BEGIN A-----\nQUJD\n';
+      var B = '-----BEGIN A-----\nREVG\n';
+      var END = '-----END A-----\n';
+
+      function _decode(pem) {
+        return PEM.decode(pem).map(function(msg) {
+          return msg.body;
+        });
+      }
+
+      function _checkInvalid(pem) {
+        [pem, pem.replace(/\n/g, '\r\n')].forEach(function(pem) {
+          ASSERT.throws(function() {
+            PEM.decode(pem);
+          },
+          /^Error: Invalid PEM formatted message.$/);
+        });
+      }
+
+      it('should end a message at its first END line', function() {
+        [
+          // blank line and another body after the message
+          {pem: A + END + '\nREVG\n' + END, bodies: ['ABC']},
+          // blank line at the start of the next message
+          {
+            pem: A + END + '-----BEGIN A-----\n\nREVG\n' + END,
+            bodies: ['ABC', 'DEF']
+          },
+          {pem: A + END + B + END, bodies: ['ABC', 'DEF']}
+        ].forEach(function(test) {
+          ASSERT.deepEqual(_decode(test.pem), test.bodies);
+          ASSERT.deepEqual(
+            _decode(test.pem.replace(/\n/g, '\r\n')), test.bodies);
+        });
+      });
+
+      it('should not use an END line of a later message', function() {
+        // the headers of the first message have no blank line after them
+        _checkInvalid('-----BEGIN A-----\nProc-Type: 4,MIC-CLEAR\nQUJD\n' +
+          END + '\nREVG\n' + END);
+      });
+
+      it('should reject a message without an END line', function() {
+        _checkInvalid(A + B + END);
+        _checkInvalid(A + '\n' + B + END);
+        _checkInvalid(A + '-----BEGIN B-----\nREVG\n-----END B-----\n');
+        _checkInvalid('-----BEGIN A-----\nX-Header: a-b\n\nQUJD\n' + B + END);
+        // after a complete message
+        _checkInvalid(A + END + A + B + END);
+      });
+
+      it('should reject a malformed message with an END line', function() {
+        // OpenSSL and Node.js ignore control and other characters at the end
+        // of a line, and read the first message
+        ['\x00', '\x01', '\x80', '\u00e9', '!', '"'].forEach(function(c) {
+          _checkInvalid('-----BEGIN A-----\nQUJD' + c + '\n' + END + B + END);
+          _checkInvalid('-----BEGIN A-----' + c + '\nQUJD\n' + END + B + END);
+          // after a complete message
+          _checkInvalid(B + END + '-----BEGIN A-----\nQUJD' + c + '\n' + END);
+        });
+      });
+
+      it('should ignore other text between messages', function() {
+        ASSERT.deepEqual(_decode('\x00\u00e9\n' + A + END + '\u00e9 "x"\n' +
+          B + END + '\x01'), ['ABC', 'DEF']);
+        // trailing spaces and indented lines
+        ASSERT.deepEqual(_decode('-----BEGIN A-----  \n  QUJD  \n' + END +
+          '  ' + B + '  ' + END), ['ABC', 'DEF']);
+      });
+
+      it('should ignore a BEGIN marker after other text', function() {
+        ASSERT.deepEqual(
+          _decode('see -----BEGIN A----- below:\n' + A + END), ['ABC']);
+      });
+
+      it('should reject a first message that does not start a line',
+        function() {
+          // see GHSA-9rvg-9c62-g845; OpenSSL and Node.js read the second one
+          ['Comment: ', ' ', '\t', 'x\r', '\x00', 'text\n '].forEach(
+            function(text) {
+              _checkInvalid(text + A + END + B + END);
+              _checkInvalid(text + A + END + 'text\n' + B + END);
+              _checkInvalid(text + '-----BEGIN A-----\nX-Header: a\n\nQUJD\n' +
+                END + B + END);
+              // no other message to read
+              ASSERT.deepEqual(_decode(text + A + END), ['ABC']);
+              ASSERT.deepEqual(
+                _decode(text + A + END + ' ' + B + END), ['ABC', 'DEF']);
+              // not the first message
+              ASSERT.deepEqual(
+                _decode(B + END + text + A + END + B + END),
+                ['DEF', 'ABC', 'DEF']);
+            });
+          // a message in the headers of the first one
+          _checkInvalid(' -----BEGIN A-----\nX-Header: a\n' +
+            '-----BEGIN B-----\nREVG\n-----END B-----\n\nQUJD\n' + END);
+          // the first one is truncated, so all parsers read the second one
+          ASSERT.deepEqual(_decode(' ' + A + B + END), ['DEF']);
+        });
+
+      it('should reject a first message with other text in its lines',
+        function() {
+          // see GHSA-ccvm-fpwg-3f8f; OpenSSL reads the second message
+          var BEGIN = '-----BEGIN A-----';
+          [
+            // after BEGIN
+            BEGIN + ':\nQUJD\n' + END,
+            BEGIN + 'QUJD\n' + END,
+            BEGIN + '\rQUJD\n' + END,
+            BEGIN + ' Proc-Type: 4,CLEAR\n\nQUJD\n' + END,
+            // in the body
+            BEGIN + '\nQU:JD\n' + END,
+            BEGIN + '\nQUJD\n:\n' + END,
+            BEGIN + '\nQU\fJD\n' + END,
+            BEGIN + '\nQU\u00a0JD\n' + END,
+            BEGIN + '\nProc-Type: 4,CLEAR\n\nQU:JD\n' + END,
+            // after END
+            A + '-----END A----- x\n',
+            A + '-----END A-----\u00a0\n',
+            A + '-----END A------\n'
+          ].forEach(function(message) {
+            _checkInvalid(message + B + END);
+            _checkInvalid(message + 'text\n' + B + END);
+            // no other message to read
+            ASSERT.deepEqual(_decode(message), ['ABC']);
+            // not the first message
+            ASSERT.deepEqual(
+              _decode(B + END + message + B + END), ['DEF', 'ABC', 'DEF']);
+          });
+        });
+
+      it('should reject a first message if a part of a long line is the next',
+        function() {
+          function _fill(chr, count) {
+            return new Array(count + 1).join(chr);
+          }
+          // OpenSSL reads lines in parts of 254 bytes
+          [
+            _fill('x', 254), _fill(' ', 508), _fill('\u20ac', 254),
+            _fill('\xe9', 127), _fill('\ud83d\ude00', 127), _fill('\xe9', 254)
+          ].forEach(function(text) {
+            _checkInvalid(' ' + A + END + text + B + END);
+            ASSERT.deepEqual(
+              _decode(' ' + A + END + 'x' + text + B + END), ['ABC', 'DEF']);
+            ASSERT.deepEqual(_decode(A + END + text + B + END), ['ABC', 'DEF']);
+          });
+        });
+
+      it('should decode several messages that OpenSSL does not read',
+        function() {
+          var messages = '\n' + A + END + B + END;
+          ASSERT.deepEqual(
+            _decode(messages.replace(/\n/g, '\n    ')), ['ABC', 'DEF']);
+          ASSERT.deepEqual(
+            _decode(messages.replace(/\n/g, '\r')), ['ABC', 'DEF']);
+        });
+
+      it('should allow a byte order mark before the first message',
+        function() {
+          ['\ufeff', '\xef\xbb\xbf'].forEach(function(bom) {
+            ASSERT.deepEqual(_decode(bom + A + END), ['ABC']);
+            ASSERT.deepEqual(
+              _decode(bom + '\n' + A + END + B + END), ['ABC', 'DEF']);
+            _checkInvalid(bom + A + B + END);
+            _checkInvalid(
+              bom + '-----BEGIN A-----\nQUJD!\n' + END + B + END);
+            // only at the start
+            _checkInvalid('\n' + bom + A + END + B + END);
+          });
+          ASSERT.deepEqual(
+            _decode('\ufeff' + A + END + B + END), ['ABC', 'DEF']);
+          // the bytes are other text if the string is encoded as UTF-8 again
+          _checkInvalid('\xef\xbb\xbf' + A + END + B + END);
+        });
+
+      it('should ignore a truncated last message', function() {
+        ASSERT.deepEqual(_decode(A + END + B), ['ABC']);
+      });
+    });
   });
 })();
