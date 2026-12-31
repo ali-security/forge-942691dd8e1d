@@ -2883,6 +2883,76 @@ var UTIL = require('../../lib/util');
       });
     });
 
+    it('should compare host names without a trailing dot', function() {
+      // see GHSA-g43v-85q5-vxpx and PoC in /tests/pocs/
+      function excluded(subtrees, leafSubject, altNames) {
+        return getError(function() {
+          verifyLeaf([nameConstraints([], subtrees)], leafSubject,
+            altNames ? [san(altNames)] : []);
+        });
+      }
+      var message =
+        'Certificate subject name is excluded by a name constraint.';
+      ASSERT.equal(excluded([[2, 'evil.com']], dn('leaf'),
+        [{type: 2, value: 'evil.com.'}]).message, message);
+      ASSERT.equal(excluded([[2, 'evil.com']], dn('leaf'),
+        [{type: 2, value: 'www.evil.com.'}]).message, message);
+      ASSERT.equal(excluded([[1, 'evil.com']], dn('leaf'),
+        [{type: 1, value: 'a@evil.com.'}]).message, message);
+      ASSERT.equal(excluded([[6, '.evil.com']], dn('leaf'),
+        [{type: 6, value: 'https://www.evil.com./'}]).message, message);
+      // a commonName checked as a dNSName (no dNSName subjectAltName)
+      ASSERT.equal(excluded([[2, 'evil.com']], dn('evil.com.'), null).message,
+        message);
+      // a base with a trailing dot
+      ASSERT.equal(excluded([[2, 'evil.com.']], dn('leaf'),
+        [{type: 2, value: 'evil.com'}]).message, message);
+      // valid names are still accepted
+      ASSERT.equal(verifyLeaf([nameConstraints([[2, 'example.com']])],
+        dn('leaf'), [san([{type: 2, value: 'www.example.com.'}])]), true);
+      ASSERT.equal(verifyLeaf([nameConstraints([], [[2, 'evil.com']])],
+        dn('leaf'), [san([{type: 2, value: 'good.com.'}])]), true);
+    });
+
+    it('should fail closed on host names with extra dots', function() {
+      // see GHSA-g43v-85q5-vxpx and PoC in /tests/pocs/
+      var err = getError(function() {
+        verifyLeaf([nameConstraints([], [[2, 'evil.com']])],
+          dn('leaf'), [san([{type: 2, value: 'evil.com..'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+      ASSERT.equal(err.nameType, 'dNSName');
+      // a base of '.' would otherwise permit any name
+      err = getError(function() {
+        verifyLeaf([nameConstraints([[2, '.']])],
+          dn('leaf'), [san([{type: 2, value: 'www.example.com'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+    });
+
+    it('should compare wildcards without a trailing dot', function() {
+      // see GHSA-g43v-85q5-vxpx: wildcards are matched against excluded
+      // subtrees by parent domain, which must ignore a trailing dot too
+      function excluded(base, leafSubject, altName) {
+        return getError(function() {
+          verifyLeaf([nameConstraints([], [[2, base]])], leafSubject,
+            altName ? [san([{type: 2, value: altName}])] : []);
+        });
+      }
+      var message =
+        'Certificate subject name is excluded by a name constraint.';
+      ASSERT.equal(excluded('bank.example.com', dn('leaf'),
+        '*.example.com.').message, message);
+      ASSERT.equal(excluded('bank.example.com.', dn('leaf'),
+        '*.example.com').message, message);
+      // a wildcard commonName checked as a dNSName
+      ASSERT.equal(excluded('bank.example.com', dn('*.example.com.'),
+        null).message, message);
+      // wildcards that can't match the excluded name are still accepted
+      ASSERT.equal(verifyLeaf([nameConstraints([], [[2, 'bank.example.com']])],
+        dn('leaf'), [san([{type: 2, value: '*.other.com.'}])]), true);
+    });
+
     it('should check every subjectAltName extension', function() {
       var ca = issue({
         subject: dn('CA'), issuer: rootDn, ca: true, raw: true,
