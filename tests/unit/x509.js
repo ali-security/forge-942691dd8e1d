@@ -2005,6 +2005,110 @@ var UTIL = require('../../lib/util');
     });
   });
 
+  describe('malformed extensions', function() {
+    var UNIVERSAL = ASN1.Class.UNIVERSAL;
+    var CONTEXT = ASN1.Class.CONTEXT_SPECIFIC;
+
+    function sequence(value) {
+      return ASN1.create(UNIVERSAL, ASN1.Type.SEQUENCE, true, value);
+    }
+
+    // creates a primitive object
+    function create(type, value, tagClass) {
+      return ASN1.create(tagClass || UNIVERSAL, type, false, value);
+    }
+
+    // parses an extension with an ASN.1 object as its value
+    function parse(name, value, critical) {
+      var values = [
+        create(ASN1.Type.OID, ASN1.oidToDer(PKI.oids[name]).getBytes()),
+        create(ASN1.Type.OCTETSTRING, ASN1.toDer(value).getBytes())
+      ];
+      if(critical) {
+        values.splice(1, 0, critical);
+      }
+      return PKI.certificateExtensionFromAsn1(
+        ASN1.fromDer(ASN1.toDer(sequence(values)).getBytes()));
+    }
+
+    var TRUE = create(ASN1.Type.BOOLEAN, '\xff');
+    var FALSE = create(ASN1.Type.BOOLEAN, '\x00');
+    var ONE = create(ASN1.Type.INTEGER, '\x01');
+
+    function checkBasicConstraints(value, cA, pathLenConstraint) {
+      var ext = parse('basicConstraints', value);
+      ASSERT.strictEqual(ext.cA, cA);
+      ASSERT.strictEqual(ext.pathLenConstraint, pathLenConstraint);
+    }
+
+    it('should read basicConstraints', function() {
+      checkBasicConstraints(sequence([]), false);
+      checkBasicConstraints(sequence([TRUE]), true);
+      checkBasicConstraints(sequence([TRUE, ONE]), true, 1);
+      // not DER, but accepted
+      checkBasicConstraints(sequence([FALSE]), false);
+      checkBasicConstraints(sequence([create(ASN1.Type.BOOLEAN, '\x01')]), true);
+      checkBasicConstraints(sequence([ONE]), false, 1);
+      checkBasicConstraints(sequence([FALSE, ONE]), false, 1);
+    });
+
+    it('should not read malformed basicConstraints as a CA', function() {
+      [
+        // other classes with the tag number of BOOLEAN
+        sequence([create(ASN1.Type.BOOLEAN, '\xff', CONTEXT)]),
+        sequence([create(ASN1.Type.BOOLEAN, '\xff', ASN1.Class.APPLICATION)]),
+        sequence([create(ASN1.Type.BOOLEAN, '\xff', ASN1.Class.PRIVATE)]),
+        // not a SEQUENCE
+        ASN1.create(UNIVERSAL, ASN1.Type.SET, true, [TRUE]),
+        ASN1.create(CONTEXT, ASN1.Type.SEQUENCE, true, [TRUE]),
+        TRUE,
+        // not one byte
+        sequence([create(ASN1.Type.BOOLEAN, '')]),
+        sequence([create(ASN1.Type.BOOLEAN, '\xff\xff')]),
+        sequence([ASN1.create(UNIVERSAL, ASN1.Type.BOOLEAN, true, [TRUE])]),
+        // pathLenConstraint is not an INTEGER
+        sequence([TRUE, create(ASN1.Type.INTEGER, '\x01', CONTEXT)]),
+        sequence([TRUE, create(ASN1.Type.OCTETSTRING, '\x01')]),
+        sequence([TRUE, create(ASN1.Type.INTEGER, '')])
+      ].forEach(function(value) {
+        checkBasicConstraints(value, false);
+      });
+      // other values
+      checkBasicConstraints(sequence([TRUE, ONE, ONE]), false, 1);
+      checkBasicConstraints(sequence([ONE, TRUE]), false, 1);
+    });
+
+    it('should only read alternative names with a valid class', function() {
+      var ext = parse('subjectAltName', sequence([
+        create(2, 'a.test', CONTEXT), create(2, 'b.test')]));
+      ASSERT.deepEqual(ext.altNames, [{type: 2, value: 'a.test'}]);
+    });
+
+    it('should only read OIDs in extKeyUsage', function() {
+      var serverAuth = ASN1.oidToDer(PKI.oids.serverAuth).getBytes();
+      var clientAuth = ASN1.oidToDer(PKI.oids.clientAuth).getBytes();
+      var ext = parse('extKeyUsage', sequence([
+        create(ASN1.Type.OID, serverAuth),
+        create(ASN1.Type.OID, clientAuth, CONTEXT)]));
+      ASSERT.strictEqual(ext.serverAuth, true);
+      ASSERT.ok(!('clientAuth' in ext));
+    });
+
+    it('should reject a critical flag that is not a BOOLEAN', function() {
+      ASSERT.strictEqual(
+        parse('basicConstraints', sequence([]), TRUE).critical, true);
+      ASSERT.strictEqual(
+        parse('basicConstraints', sequence([]), FALSE).critical, false);
+      // not one byte, so not FALSE
+      ASSERT.strictEqual(parse('basicConstraints', sequence([]),
+        create(ASN1.Type.BOOLEAN, '\x00\xff')).critical, true);
+      ASSERT.throws(function() {
+        parse('basicConstraints', sequence([]),
+          create(ASN1.Type.BOOLEAN, '\x00', CONTEXT));
+      }, /Extension value is not an OCTET STRING/);
+    });
+  });
+
   describe('names with characters above 0xFF', function() {
     // see GHSA-v27q-xm59-5w47 and PoC in /tests/pocs/
     var privateKey = PKI.privateKeyFromPem(_pem.privateKey);
@@ -2625,6 +2729,43 @@ var UTIL = require('../../lib/util');
         [san([{type: 2, value: 'www.example.com'}])]), true);
     });
 
+    it('should decode a subject emailAddress by its string type', function() {
+      var excluded = [nameConstraints([], [[1, 'evil.com']])];
+
+      function verify(type, value) {
+        var subject = dn('leaf');
+        subject.push(
+          {name: 'emailAddress', valueTagClass: type, value: value});
+        return verifyLeaf(excluded, subject, []);
+      }
+
+      function ucs4(str) {
+        return str.replace(/[^]/g, '\x00\x00\x00$&');
+      }
+
+      [
+        [ASN1.Type.IA5STRING, 'user@evil.com'],
+        [ASN1.Type.UTF8, 'user@evil.com'],
+        [ASN1.Type.BMPSTRING, 'user@evil.com'],
+        // UniversalString
+        [28, ucs4('user@evil.com')]
+      ].forEach(function(args) {
+        var err = getError(function() {
+          verify(args[0], args[1]);
+        });
+        ASSERT.equal(err.error, PKI.certificateError.bad_certificate);
+        ASSERT.equal(err.nameValue, 'user@evil.com');
+      });
+      ASSERT.equal(verify(28, ucs4('user@good.com')), true);
+
+      // not a valid UniversalString
+      var err = getError(function() {
+        verify(28, ucs4('user@evil.com') + 'x');
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+      ASSERT.equal(err.nameType, 'rfc822Name');
+    });
+
     it('should check the host of a uniformResourceIdentifier', function() {
       ASSERT.equal(verifyLeaf([nameConstraints([[6, '.example.com']])],
         dn('leaf'),
@@ -2914,6 +3055,15 @@ var UTIL = require('../../lib/util');
           [{name: 'commonName', value: ucs4('evil.com'), valueTagClass: 28}],
           []);
       }).nameValue, 'evil.com');
+      // not a valid UniversalString, but applications see 'evil.com'
+      var invalid = [
+        {name: 'commonName', value: 'evil.com', valueTagClass: 28}];
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([[2, '.example.com']])], invalid, []);
+      }).nameValue, 'evil.com');
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([], [[2, 'evil.com']])], invalid, []);
+      }).nameValue, 'evil.com');
       // permitted names in other string types
       var permitted = [nameConstraints([[4, [{name: 'organizationName',
         value: 'Caf\u00e9', valueTagClass: ASN1.Type.UTF8}]]])];
@@ -3127,6 +3277,121 @@ var UTIL = require('../../lib/util');
       // wildcards that can't match the excluded name are still accepted
       ASSERT.equal(verifyLeaf([nameConstraints([], [[2, 'bank.example.com']])],
         dn('leaf'), [san([{type: 2, value: '*.other.com.'}])]), true);
+    });
+
+    describe('directoryNames with multi-valued RDNs', function() {
+      // see GHSA-cr65-7wx4-q5vw
+      // creates a name from an array of RDNs, that are arrays of
+      // [short name, value]
+      function _name(rdns) {
+        return ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true,
+          rdns.map(function(rdn) {
+            return ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SET, true,
+              rdn.map(function(attr) {
+                var name = PKI.distinguishedNameToAsn1(
+                  {attributes: [{type: PKI.oids[
+                    {O: 'organizationName', OU: 'organizationalUnitName',
+                      CN: 'commonName'}[attr[0]]], value: attr[1]}]});
+                return name.value[0].value[0];
+              }));
+          }));
+      }
+
+      var subtree = function(tag, rdns) {
+        return ASN1.create(ASN1.Class.CONTEXT_SPECIFIC, tag, true, [
+          ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true, [
+            ASN1.create(
+              ASN1.Class.CONTEXT_SPECIFIC, 4, true, [_name(rdns)])
+          ])
+        ]);
+      };
+
+      // verifies a certificate with a subject under a CA with one subtree
+      function _verify(tag, base, subject) {
+        var ca = issue({
+          subject: dn('CA'), issuer: rootDn, ca: true, extensions: [{
+            id: '2.5.29.30',
+            value: ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true,
+              [subtree(tag, base)])
+          }]
+        });
+        var leaf = PKI.certificateToAsn1(
+          issue({subject: dn('leaf'), issuer: dn('CA')}));
+        // change the subject and sign again
+        var tbs = leaf.value[0];
+        tbs.value[5] = _name(subject);
+        var md = MD.sha256.create();
+        md.update(ASN1.toDer(tbs).getBytes());
+        leaf.value[2].value = '\x00' + keys.privateKey.sign(md);
+        leaf = PKI.certificateFromAsn1(
+          ASN1.fromDer(ASN1.toDer(leaf).getBytes()));
+        try {
+          return PKI.verifyCertificateChain(caStore, [leaf, ca]);
+        } catch(e) {
+          ASSERT.equal(e.nameType, 'directoryName');
+          if(e.error === PKI.certificateError.unsupported_certificate) {
+            return null;
+          }
+          ASSERT.equal(e.error, PKI.certificateError.bad_certificate);
+          return false;
+        }
+      }
+
+      var O = ['O', 'Good'];
+      var OU = ['OU', 'Sales'];
+      var CN = ['CN', 'leaf'];
+
+      it('should check permitted subtrees', function() {
+        // same RDNs, in any order and with any case
+        ASSERT.equal(_verify(0, [[O]], [[O], [CN]]), true);
+        ASSERT.equal(_verify(0, [[O], [OU]], [[O], [OU], [CN]]), true);
+        ASSERT.equal(_verify(0, [[O, OU]], [[O, OU], [CN]]), true);
+        ASSERT.equal(_verify(0, [[O, OU]], [[OU, O], [CN]]), true);
+        ASSERT.equal(
+          _verify(0, [[O, OU]], [[['OU', 'SALES'], O], [CN]]), true);
+        // other attributes in an RDN
+        ASSERT.equal(_verify(0, [[O]], [[O, OU], [CN]]), false);
+        ASSERT.equal(_verify(0, [[O, OU]], [[O, O], [CN]]), false);
+        ASSERT.equal(_verify(0, [[O, O]], [[O, OU], [CN]]), false);
+        ASSERT.equal(_verify(0, [[O, OU]], [[O, ['OU', 'x']]]), false);
+        // other RDN boundaries
+        ASSERT.equal(_verify(0, [[O], [OU]], [[O, OU], [CN]]), false);
+        ASSERT.equal(_verify(0, [[O, OU]], [[O], [OU], [CN]]), false);
+      });
+
+      it('should check excluded subtrees', function() {
+        ASSERT.equal(_verify(1, [[O]], [[O], [CN]]), false);
+        ASSERT.equal(_verify(1, [[O, OU]], [[O, OU], [CN]]), false);
+        // in any order
+        ASSERT.equal(_verify(1, [[O, OU]], [[OU, O], [CN]]), false);
+        // with more attributes
+        ASSERT.equal(_verify(1, [[O]], [[O, OU], [CN]]), false);
+        ASSERT.equal(_verify(1, [[O]], [[OU, O], [CN]]), false);
+        // others
+        ASSERT.equal(_verify(1, [[O, OU]], [[O], [CN]]), true);
+        ASSERT.equal(_verify(1, [[O]], [[['O', 'x']], [CN]]), true);
+        ASSERT.equal(_verify(1, [[O]], [[OU], [O], [CN]]), true);
+      });
+
+      it('should fail closed on RDNs without attributes', function() {
+        [
+          [[], [O], [CN]], [[], [], [O], [CN]], [[O], [], [CN]], [[O], [CN], []]
+        ].forEach(function(subject) {
+          ASSERT.equal(_verify(1, [[O]], subject), null);
+          ASSERT.equal(_verify(0, [[O]], subject), null);
+        });
+        // in a constraint
+        ASSERT.equal(_verify(1, [[], [O]], [[O], [CN]]), null);
+        ASSERT.equal(_verify(0, [[O], []], [[O], [CN]]), null);
+      });
+
+      it('should not change parsed attributes', function() {
+        var attributes = PKI.RDNAttributesAsArray(_name([[O, OU], [CN]]));
+        ASSERT.deepEqual(Object.keys(attributes), ['0', '1', '2']);
+        ASSERT.deepEqual(attributes.map(function(attr) {
+          return attr.shortName + '=' + attr.value;
+        }), ['O=Good', 'OU=Sales', 'CN=leaf']);
+      });
     });
 
     it('should check every subjectAltName extension', function() {
