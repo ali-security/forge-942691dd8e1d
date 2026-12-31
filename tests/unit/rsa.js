@@ -8,8 +8,14 @@ var PSS = require('../../lib/pss');
 var RANDOM = require('../../lib/random');
 var RSA = require('../../lib/rsa');
 var UTIL = require('../../lib/util');
+var SKIP = require('../support/skip-report');
 
 (function() {
+  var NON_DETERMINISTIC = UTIL.isNodejs ?
+    'native crypto.generateKeyPair(Sync) (Node >= 10.12) ignores the ' +
+      'seeded PRNG, so keys are non-deterministic' :
+    'async browser keygen uses multiple workers with race conditions, ' +
+      'so keys are non-deterministic';
   var _pem = {
     privateKey: '-----BEGIN RSA PRIVATE KEY-----\r\n' +
       'MIICXQIBAAKBgQDL0EugUiNGMWscLAVM0VoMdhDZEJOqdsUMpx9U0YZI7szokJqQ\r\n' +
@@ -207,7 +213,7 @@ var UTIL = require('../../lib/util');
       function() {
       if(!isDeterministic(true, false, false) ||
         !isDeterministic(true, false, true)) {
-        this.skip();
+        SKIP.skip(this, NON_DETERMINISTIC);
       }
       var pair1 = _genSync({samePrng: true});
       // save
@@ -224,7 +230,7 @@ var UTIL = require('../../lib/util');
       '(prng+sync+purejs,prng+sync+purejs)', function() {
       if(!isDeterministic(true, false, true) ||
         !isDeterministic(true, false, true)) {
-        this.skip();
+        SKIP.skip(this, NON_DETERMINISTIC);
       }
       // save
       var purejs = FORGE.options.usePureJavaScript;
@@ -241,7 +247,7 @@ var UTIL = require('../../lib/util');
       function(done) {
       if(!isDeterministic(true, false, false) ||
         !isDeterministic(true, true, false)) {
-        this.skip();
+        SKIP.skip(this, NON_DETERMINISTIC);
       }
       var pair1 = _genSync({samePrng: true});
       _genAsync({samePrng: true}, function(pair2) {
@@ -254,7 +260,7 @@ var UTIL = require('../../lib/util');
       function(done) {
       if(!isDeterministic(true, true, false) ||
         !isDeterministic(true, false, false)) {
-        this.skip();
+        SKIP.skip(this, NON_DETERMINISTIC);
       }
       _genAsync({samePrng: true}, function(pair1) {
         var pair2 = _genSync({samePrng: true});
@@ -267,7 +273,7 @@ var UTIL = require('../../lib/util');
       function(done) {
       if(!isDeterministic(true, true, false) ||
         !isDeterministic(true, true, false)) {
-        this.skip();
+        SKIP.skip(this, NON_DETERMINISTIC);
       }
       var pair1;
       var pair2;

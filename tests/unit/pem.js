@@ -1,5 +1,6 @@
 var ASSERT = require('assert');
 var PEM = require('../../lib/pem');
+var SKIP = require('../support/skip-report');
 
 (function() {
   var _input = '-----BEGIN PRIVACY-ENHANCED MESSAGE-----\r\n' +
@@ -256,7 +257,7 @@ var PEM = require('../../lib/pem');
       it('should decode a Buffer', function() {
         // node-jose passes a Buffer
         if(typeof Buffer === 'undefined') {
-          this.skip();
+          SKIP.skip(this, 'no Buffer global in this environment (browser bundle)');
         }
         var msgs = PEM.decode(Buffer.from('-----BEGIN A-----\nQUJD\n' +
           '-----END A-----\n'));
