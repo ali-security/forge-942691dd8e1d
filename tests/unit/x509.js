@@ -2799,6 +2799,90 @@ var UTIL = require('../../lib/util');
         dn('leaf'), [san([{type: 6, value: 'urn:uuid:1234'}])]), true);
     });
 
+    it('should check wildcard dNSNames against excluded subtrees', function() {
+      // see GHSA-v534-89xw-5wvm and PoC in /tests/pocs/
+      var exclude = [nameConstraints([], [[2, 'bank.example.com']])];
+      function dnsName(value) {
+        return [san([{type: 2, value: value}])];
+      }
+      function excluded(leafSubject, leafExtensions) {
+        return getError(function() {
+          verifyLeaf(exclude, leafSubject, leafExtensions);
+        }).message;
+      }
+      var message =
+        'Certificate subject name is excluded by a name constraint.';
+      ASSERT.equal(excluded(dn('leaf'), dnsName('*.example.com')), message);
+      ASSERT.equal(excluded(dn('leaf'), dnsName('ba*.example.com')), message);
+      ASSERT.equal(excluded(dn('leaf'), dnsName('*.bank.example.com')),
+        message);
+      // a wildcard commonName checked as a dNSName
+      ASSERT.equal(excluded(dn('*.example.com'), []), message);
+      // wildcards that can't match the excluded name
+      ASSERT.equal(verifyLeaf(exclude, dn('leaf'), dnsName('*.other.com')),
+        true);
+      ASSERT.equal(verifyLeaf(exclude, dn('leaf'),
+        dnsName('*.www.example.com')), true);
+      ASSERT.equal(verifyLeaf(exclude, dn('leaf'), dnsName('www.example.com')),
+        true);
+      // permitted subtrees compare wildcards as written
+      var permit = [nameConstraints([[2, 'example.com']])];
+      ASSERT.equal(verifyLeaf(permit, dn('leaf'), dnsName('*.example.com')),
+        true);
+      ASSERT.equal(verifyLeaf(permit, dn('*.example.com'), []), true);
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([[2, 'bank.example.com']])], dn('leaf'),
+          dnsName('*.example.com'));
+      }).message, 'Certificate subject name is not permitted by a name ' +
+        'constraint.');
+    });
+
+    it('should only scan long host names once', function() {
+      // see GHSA-54mv-5qqw-jjmg and PoC in /tests/pocs/
+      function _repeat(str, count) {
+        return new Array(count + 1).join(str);
+      }
+
+      // counts the characters that indexOf() may scan during verification
+      function _countScanned(cn, excluded) {
+        var ca = issue({
+          subject: dn('CA'), issuer: rootDn, ca: true,
+          extensions: [nameConstraints([], excluded)]
+        });
+        var leaf = issue({subject: dn(cn), issuer: dn('CA')});
+        var scanned = 0;
+        var indexOf = String.prototype.indexOf;
+        String.prototype.indexOf = function() {
+          scanned += this.length;
+          return indexOf.apply(this, arguments);
+        };
+        try {
+          ASSERT.equal(
+            PKI.verifyCertificateChain(caStore, [leaf, ca]), true);
+        } finally {
+          String.prototype.indexOf = indexOf;
+        }
+        return scanned;
+      }
+
+      var length = 10000;
+      var excluded = [];
+      for(var i = 0; i < 500; ++i) {
+        excluded.push([2, 'x']);
+      }
+      [
+        // many wildcard characters
+        {cn: _repeat('*', length) + '.example.com', excluded: [[2, 'x']]},
+        // many subtrees, without and with a wildcard
+        {cn: _repeat('a', length) + '.example.com', excluded: excluded},
+        {cn: '*.' + _repeat('a', length) + '.com', excluded: excluded}
+      ].forEach(function(test) {
+        // more than 5000000 if names are scanned for each character or subtree
+        var scanned = _countScanned(test.cn, test.excluded);
+        ASSERT.ok(scanned < 20 * length, 'scanned ' + scanned);
+      });
+    });
+
     it('should check every subjectAltName extension', function() {
       var ca = issue({
         subject: dn('CA'), issuer: rootDn, ca: true, raw: true,
